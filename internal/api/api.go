@@ -139,13 +139,13 @@ func (s *Server) Routes() chi.Router {
 	r.Post("/contracts:batch", s.write(s.batchRegisterContracts))
 	r.Get("/wasm/{hash}.wasm", s.getWasmModule)
 	r.Get("/wasm/{hash}", s.getWasmSpec)
-	r.Post("/wasm/{hash}", s.write(s.catalogWasm))
+	r.Post("/wasm/{hash}", s.write(s.rateLimited(s.catalogWasm)))
 	r.Get("/wasm/{hash}/contracts", s.listWasmContracts)
 	r.Get("/contracts/{id}", cacheable(s.getContract))
 	r.Patch("/contracts/{id}", s.write(s.renameContract))
 	r.Put("/contracts/{id}/source", s.write(s.updateContractSource))
 	r.Put("/contracts/{id}/tags", s.write(s.setContractTags))
-	r.Post("/contracts/{id}/verify", s.write(s.verifyPublisher))
+	r.Post("/contracts/{id}/verify", s.write(s.rateLimited(s.verifyPublisher)))
 	r.Put("/contracts/{id}/deprecation", s.write(s.setContractDeprecation))
 	r.Delete("/contracts/{id}/deprecation", s.write(s.clearContractDeprecation))
 	r.Post("/contracts/{id}/refresh", s.write(s.rateLimited(s.refreshContract)))
@@ -165,7 +165,7 @@ func (s *Server) Routes() chi.Router {
 	r.Get("/upgrades/stream", s.streamUpgrades)
 	r.Get("/upgrades.atom", s.upgradesAtom)
 	r.Get("/openapi.json", serveOpenAPI)
-	r.Post("/subscriptions", s.write(s.subscribeContract))
+	r.Post("/subscriptions", s.write(s.rateLimited(s.subscribeContract)))
 	r.Get("/subscriptions", s.listSubscriptions)
 	r.Delete("/subscriptions/{secret}", s.write(s.unsubscribeContract))
 
@@ -199,8 +199,9 @@ func (s *Server) write(h http.HandlerFunc) http.HandlerFunc {
 // "unauthorized", which carries the presented secret nowhere.
 func (s *Server) requireBearer(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok {
+		auth := r.Header.Get("Authorization")
+		scheme, token, ok := strings.Cut(auth, " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") {
 			writeError(w, http.StatusBadRequest,
 				"Authorization header must be Bearer authentication")
 			return
@@ -846,12 +847,6 @@ func (s *Server) getPythonClient(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(source)) //nolint:gosec // generated Python, served as text/plain with nosniff
 }
 
-// cacheLifetime is how long a response pinned by ?wasm_hash= may be reused
-// without asking again. A year is the practical maximum for a public
-// resource; the version behind such a response cannot change, because the
-// hash is the SHA-256 of the module that produced it.
-const cacheLifetime = 31536000 // one year, in seconds
-
 // cacheable gives a handler's 200 responses an ETag and the Cache-Control
 // that matches how stable they are, and answers a matching If-None-Match
 // with 304 Not Modified and no body.
@@ -863,11 +858,11 @@ const cacheLifetime = 31536000 // one year, in seconds
 // invalidates the cached copy on its own, with no version constant for a
 // future change to be forgotten.
 //
-// The stability comes from the request. ?wasm_hash= names a version, and a
-// version is immutable, so the answer may sit in a cache for a year. Without
-// it the response describes "current", which moves when the contract is
-// upgraded, so the client must revalidate: no-cache means the cached body is
-// never used without a round trip, but a 304 still spares the transfer.
+// The stability comes from the request. ?wasm_hash= names a version, but the
+// response still carries mutable fields — name, tags, source, deprecation
+// data, whether it is current — so it must not be marked immutable. The
+// client always revalidates: no-cache means the cached body is never used
+// without a round trip, but a 304 still spares the transfer.
 //
 // Anything that is not a 200 passes straight through. An error body names a
 // problem that may be gone on the next request, and must not be remembered.
@@ -884,10 +879,11 @@ func cacheable(next http.HandlerFunc) http.HandlerFunc {
 		sum := sha256.Sum256(buffer.body.Bytes())
 		etag := `"` + hex.EncodeToString(sum[:]) + `"`
 
-		cacheControl := "no-cache" // "current" moves; revalidate before use
-		if strings.TrimSpace(r.URL.Query().Get("wasm_hash")) != "" {
-			cacheControl = fmt.Sprintf("public, max-age=%d, immutable", cacheLifetime)
-		}
+		// Even when ?wasm_hash= pins a version, the body carries mutable
+		// fields — name, tags, source, deprecation data, whether it is
+		// current — so the response must never be marked immutable. Revalidate
+		// with the ETag instead; a 304 still spares the transfer.
+		cacheControl := "no-cache"
 
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", cacheControl)
