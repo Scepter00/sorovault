@@ -854,12 +854,6 @@ func (s *Server) clientDeprecation(ctx context.Context, network, contractID stri
 	}
 }
 
-// cacheLifetime is how long a response pinned by ?wasm_hash= may be reused
-// without asking again. A year is the practical maximum for a public
-// resource; the version behind such a response cannot change, because the
-// hash is the SHA-256 of the module that produced it.
-const cacheLifetime = 31536000 // one year, in seconds
-
 // cacheable gives a handler's 200 responses an ETag and the Cache-Control
 // that matches how stable they are, and answers a matching If-None-Match
 // with 304 Not Modified and no body.
